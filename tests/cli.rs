@@ -51,8 +51,8 @@ fn messages() {
     );
     assert_eq!(err(&d, &["release", &a, "x", "y"]), "tk lock: y is not owned\ntk lock: nothing was released\n");
     assert!(err(&d, &["acquire", &a, "new"]).contains("create it first"));
-    assert!(err(&d, &["init", "--remote", "host:path"]).contains("already exists and is not connected"));
-    assert!(err(&d.join("sub"), &["init", "--remote", "host:path"]).contains("in a parent folder already covers"));
+    assert!(err(&d, &["init", "--remote", "host:path"]).contains("ask the user before replacing it"));
+    assert!(err(&d.join("sub"), &["init", "--remote", "host:path"]).contains("connect a clone outside that folder"));
     fs::write(d.join(".tk.lock"), "remote\thost\tpath\n\n").unwrap();
     assert!(err(&d.join("sub"), &["init", "--remote", "host:path"]).contains("already connects this one to host:path"));
 }

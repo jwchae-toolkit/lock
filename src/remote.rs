@@ -89,7 +89,8 @@ fn create_key(key: &Path) {
 }
 
 fn not_connected(dir: &Path) -> String {
-    format!("{} already exists and is not connected to another machine; delete it first", dir.join(STATE).display())
+    format!("{} already exists and is not connected to another machine; \
+         check tk lock list and ask the user before replacing it", dir.join(STATE).display())
 }
 
 /// Point the current folder at the .tk.lock of another machine, after checking that it works.
@@ -106,7 +107,7 @@ pub fn connect(target: &str) {
             None if root == dir => fail(&not_connected(&dir)),
             None => fail(&format!(
                 "{} in a parent folder already covers this one and is not connected to another machine; \
-                 delete it first, or keep using it",
+                 keep using it, or connect a clone outside that folder",
                 file.display()
             )),
             Some((host, path)) if root != dir => fail(&format!(
