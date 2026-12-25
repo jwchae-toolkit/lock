@@ -2,7 +2,8 @@
 //! `init` issues a session id; `acquire` and `release` take it as the first argument.
 //! State is .tk.lock, found by walking up from each path, one tab-separated record per line:
 //!   session <id> <issued>
-//!   lock <path relative to .tk.lock, with /> <id> <acquired>
+//!   lock <path relative to .tk.lock, with /> <id> <acquired> [<released>]
+//!       only the last one of each path; owned until released
 //! or a single record that hands every command to another machine over ssh, see remote.rs:
 //!   remote <host> <path>
 //! Times are unix seconds. An empty line ends the records; anything after it is ignored.
@@ -31,6 +32,7 @@ const USAGE: &str = "usage: tk lock <command>
   release <id> <path>...  give up owned files, even if they were deleted
   release <id>            give up every file the session owns
   list                    print owned files: <path> <id> <minutes since acquired>
+  list -l                 also print released files, with the times of the last acquire and release
   serve                   answer one request from another machine; run by ssh
   acquire and release change nothing unless every path succeeds
   exit code: 0 ok, 1 owned by another session or not owned, 2 other errors";
@@ -44,10 +46,11 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Owner of one file.
+/// Last owner of one file.
 struct Lock {
     owner: String,
-    time: u64,
+    acquired: u64,
+    released: Option<u64>,
 }
 
 /// Contents of .tk.lock, which stays locked until this is dropped.
@@ -93,14 +96,21 @@ impl State {
                 ["session", id, t] => {
                     state.sessions.insert(id.to_string(), time(t));
                 }
-                ["lock", path, id, t] => {
-                    state.locks.insert(path.to_string(), Lock { owner: id.to_string(), time: time(t) });
+                ["lock", path, id, acquired, released @ ..] if released.len() < 2 => {
+                    let released = released.first().map(|t| time(t));
+                    let lock = Lock { owner: id.to_string(), acquired: time(acquired), released };
+                    state.locks.insert(path.to_string(), lock);
                 }
                 ["remote", host, path] => state.remote = Some((host.to_string(), path.to_string())),
                 _ => bad(),
             }
         }
         state
+    }
+
+    /// Current owner of a path.
+    fn owner(&self, path: &str) -> Option<&str> {
+        self.locks.get(path).filter(|l| l.released.is_none()).map(|l| l.owner.as_str())
     }
 
     fn save(&mut self) {
@@ -111,8 +121,9 @@ impl State {
         for (id, t) in &self.sessions {
             text += &format!("session\t{id}\t{t}\n");
         }
-        for (path, Lock { owner, time }) in &self.locks {
-            text += &format!("lock\t{path}\t{owner}\t{time}\n");
+        for (path, Lock { owner, acquired, released }) in &self.locks {
+            let released = released.map_or(String::new(), |t| format!("\t{t}"));
+            text += &format!("lock\t{path}\t{owner}\t{acquired}{released}\n");
         }
         text.push('\n');
         // One write, then drop the old tail, so a kill at any point leaves readable records.
@@ -205,6 +216,7 @@ fn apply(state: State, args: &[&str]) {
         ["release", id] => release_all(state, id),
         ["release", id, paths @ ..] => release(state, id, paths),
         ["list"] => list(state),
+        ["list", "-l"] => list_times(state),
         _ => fail("invalid request"),
     }
 }
@@ -228,15 +240,23 @@ fn init(mut state: State) {
     if state.is_new {
         eprintln!("created {}", state.root.join(STATE).display());
     }
+    // Only the id goes to stdout, so scripts can capture it.
     println!("{id}");
+    eprintln!(
+        "this is your session id; use it as follows:
+  tk lock acquire {id} <path>...  own existing files before editing them
+  tk lock release {id} <path>...  give them up when done
+  tk lock release {id}            give up all of them
+  tk lock list [-l]               show owned files; -l adds times and released files"
+    );
 }
 
 fn acquire(mut state: State, id: &str, paths: &[&str]) {
     check_session(&state, id);
     let mut conflict = false;
     for path in paths {
-        if let Some(lock) = state.locks.get(*path).filter(|l| l.owner != id) {
-            eprintln!("tk lock: {path} is owned by {}", lock.owner);
+        if let Some(owner) = state.owner(path).filter(|owner| *owner != id) {
+            eprintln!("tk lock: {path} is owned by {owner}");
             conflict = true;
         }
     }
@@ -244,7 +264,10 @@ fn acquire(mut state: State, id: &str, paths: &[&str]) {
         exit(1);
     }
     for path in paths {
-        state.locks.entry(path.to_string()).or_insert_with(|| Lock { owner: id.to_string(), time: now() });
+        if state.owner(path).is_none() {
+            let lock = Lock { owner: id.to_string(), acquired: now(), released: None };
+            state.locks.insert(path.to_string(), lock);
+        }
     }
     state.save();
 }
@@ -253,9 +276,9 @@ fn release(mut state: State, id: &str, paths: &[&str]) {
     check_session(&state, id);
     let mut conflict = false;
     for path in paths {
-        match state.locks.get(*path) {
-            Some(lock) if lock.owner == id => continue,
-            Some(lock) => eprintln!("tk lock: {path} is owned by {}", lock.owner),
+        match state.owner(path) {
+            Some(owner) if owner == id => continue,
+            Some(owner) => eprintln!("tk lock: {path} is owned by {owner}"),
             None => eprintln!("tk lock: {path} is not owned"),
         }
         conflict = true;
@@ -263,19 +286,38 @@ fn release(mut state: State, id: &str, paths: &[&str]) {
     if conflict {
         exit(1);
     }
-    state.locks.retain(|path, _| !paths.contains(&path.as_str()));
+    for path in paths {
+        if let Some(lock) = state.locks.get_mut(*path) {
+            lock.released = Some(now());
+        }
+    }
     state.save();
 }
 
 fn release_all(mut state: State, id: &str) {
     check_session(&state, id);
-    state.locks.retain(|_, lock| lock.owner != id);
+    for lock in state.locks.values_mut().filter(|l| l.owner == id && l.released.is_none()) {
+        lock.released = Some(now());
+    }
     state.save();
 }
 
 fn list(state: State) {
-    for (path, Lock { owner, time }) in &state.locks {
-        println!("{path}\t{owner}\t{}m", now().saturating_sub(*time) / 60);
+    for (path, lock) in state.locks.iter().filter(|(_, l)| l.released.is_none()) {
+        println!("{path}\t{}\t{}m", lock.owner, now().saturating_sub(lock.acquired) / 60);
+    }
+}
+
+/// Paths come last, so the other columns stay aligned.
+fn list_times(state: State) {
+    let local = |t: u64| {
+        let time = chrono::DateTime::from_timestamp(t as i64, 0).map(|t| t.with_timezone(&chrono::Local));
+        time.map_or("?".to_string(), |t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+    };
+    println!("{:<4}  {:<19}  {:<19}  PATH", "ID", "ACQUIRED", "RELEASED");
+    for (path, Lock { owner, acquired, released }) in &state.locks {
+        let released = released.map_or("-".to_string(), local);
+        println!("{owner:<4}  {}  {released:<19}  {path}", local(*acquired));
     }
 }
 
@@ -297,7 +339,7 @@ fn main() {
             request.extend(paths.iter().map(String::as_str));
             run(&root, &request);
         }
-        ["list"] | ["release", _] => {
+        ["list"] | ["list", "-l"] | ["release", _] => {
             let root = find_root(&cwd());
             run(&root.unwrap_or_else(|| fail(&format!("no {STATE} here or above; run tk lock init first"))), &args);
         }

@@ -117,6 +117,25 @@ fn release_all() {
 }
 
 #[test]
+fn list_times() {
+    let d = temp("list_times");
+    touch(&d, &["x", "y"]);
+    let (a, b) = (out(&d, &["init"]), out(&d, &["init"]));
+    assert_eq!(code(&d, &["acquire", &a, "x", "y"]), 0);
+    assert_eq!(code(&d, &["release", &a, "x"]), 0);
+    let rows = |text: String| text.lines().skip(1).map(str::to_string).collect::<Vec<_>>();
+    let before = rows(out(&d, &["list", "-l"]));
+    // <id> <date> <time> <date> <time> <path>, or - while owned.
+    let columns = |row: &str| row.split_whitespace().count();
+    assert_eq!((before.len(), columns(&before[0]), columns(&before[1])), (2, 6, 5));
+    assert_eq!(out(&d, &["list"]).lines().count(), 1);
+    // A new owner replaces the released record.
+    assert_eq!(code(&d, &["acquire", &b, "x"]), 0);
+    let after = rows(out(&d, &["list", "-l"]));
+    assert!(after.len() == 2 && after[0].starts_with(&b) && columns(&after[0]) == 5);
+}
+
+#[test]
 fn interrupted_write() {
     let d = temp("interrupted");
     touch(&d, &["x"]);
@@ -196,6 +215,7 @@ fn remote() {
     assert_eq!(local(&clone.join("src"), &["acquire", &b, "it's $HOME y"]).0, 0);
     assert_eq!(code(&server, &["acquire", &a, "src/it's $HOME y"]), 1);
     assert_eq!(local(&clone, &["list"]).1, out(&server, &["list"]));
+    assert_eq!(local(&clone, &["list", "-l"]).1, out(&server, &["list", "-l"]));
     assert_eq!(local(&clone, &["release", &b]).0, 0);
     assert_eq!(out(&server, &["list"]).lines().count(), 1);
     fs::write(d.join("home/down"), "").unwrap();
