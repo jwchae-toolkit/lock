@@ -24,7 +24,7 @@ const STATE: &str = ".tk.lock";
 const USAGE: &str = "usage: tk lock <command>
   init                    print a new session id; creates .tk.lock here if no parent folder has one
   init --remote <host>:<path>
-                          use the .tk.lock in that folder of an ssh host; run by the user, once per machine
+                          use the .tk.lock in that folder of an ssh host; run by the user, once per clone
   acquire <id> <path>...  own files before editing them; they may not exist yet
   release <id> <path>...  give up owned files
   list                    print owned files: <path> <id> <minutes since acquired>
