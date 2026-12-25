@@ -14,6 +14,7 @@ mod remote;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -28,6 +29,7 @@ const USAGE: &str = "usage: tk lock <command>
                           use the .tk.lock in that folder of an ssh host; run by the user, once per clone
   acquire <id> <path>...  own existing files before editing them
   release <id> <path>...  give up owned files, even if they were deleted
+  release <id>            give up every file the session owns
   list                    print owned files: <path> <id> <minutes since acquired>
   serve                   answer one request from another machine; run by ssh
   acquire and release change nothing unless every path succeeds
@@ -200,7 +202,8 @@ fn apply(state: State, args: &[&str]) {
     match args {
         ["init"] => init(state),
         ["acquire", id, paths @ ..] if !paths.is_empty() => acquire(state, id, paths),
-        ["release", id, paths @ ..] if !paths.is_empty() => release(state, id, paths),
+        ["release", id] => release_all(state, id),
+        ["release", id, paths @ ..] => release(state, id, paths),
         ["list"] => list(state),
         _ => fail("invalid request"),
     }
@@ -213,7 +216,13 @@ fn check_session(state: &State, id: &str) {
 }
 
 fn init(mut state: State) {
-    let id = uuid::Uuid::new_v4().to_string();
+    // Short, since agents retype it in every command. RandomState is seeded by the OS.
+    let id = loop {
+        let id = format!("{:04x}", RandomState::new().build_hasher().finish() as u16);
+        if !state.sessions.contains_key(&id) {
+            break id;
+        }
+    };
     state.sessions.insert(id.clone(), now());
     state.save();
     if state.is_new {
@@ -258,6 +267,12 @@ fn release(mut state: State, id: &str, paths: &[&str]) {
     state.save();
 }
 
+fn release_all(mut state: State, id: &str) {
+    check_session(&state, id);
+    state.locks.retain(|_, lock| lock.owner != id);
+    state.save();
+}
+
 fn list(state: State) {
     for (path, Lock { owner, time }) in &state.locks {
         println!("{path}\t{owner}\t{}m", now().saturating_sub(*time) / 60);
@@ -282,7 +297,7 @@ fn main() {
             request.extend(paths.iter().map(String::as_str));
             run(&root, &request);
         }
-        ["list"] => {
+        ["list"] | ["release", _] => {
             let root = find_root(&cwd());
             run(&root.unwrap_or_else(|| fail(&format!("no {STATE} here or above; run tk lock init first"))), &args);
         }

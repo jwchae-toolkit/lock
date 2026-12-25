@@ -101,6 +101,22 @@ fn missing_files() {
 }
 
 #[test]
+fn release_all() {
+    let d = temp("release_all");
+    touch(&d, &["x", "y", "z"]);
+    let (a, b) = (out(&d, &["init"]), out(&d, &["init"]));
+    assert_eq!(code(&d, &["acquire", &a, "x", "y"]), 0);
+    assert_eq!(code(&d, &["acquire", &b, "z"]), 0);
+    // Works whatever became of the files.
+    fs::remove_file(d.join("x")).unwrap();
+    fs::create_dir(d.join("x")).unwrap();
+    assert_eq!(code(&d, &["release", "unknown"]), 2);
+    assert_eq!(code(&d, &["release", &a]), 0);
+    assert_eq!(out(&d, &["list"]), format!("z\t{b}\t0m"));
+    assert_eq!(code(&d, &["release", &a]), 0);
+}
+
+#[test]
 fn interrupted_write() {
     let d = temp("interrupted");
     touch(&d, &["x"]);
@@ -174,12 +190,14 @@ fn remote() {
     let a = out(&server, &["init"]);
     assert_eq!(local(&clone, &["init", "--remote", &target]).0, 0);
     let (status, b) = local(&clone.join("src"), &["init"]);
-    assert_eq!((status, b.len()), (0, 36));
+    assert_eq!((status, b.len()), (0, 4));
     assert_eq!(code(&server, &["acquire", &a, "src/x"]), 0);
     assert_eq!(local(&clone.join("src"), &["acquire", &b, "x"]).0, 1);
     assert_eq!(local(&clone.join("src"), &["acquire", &b, "it's $HOME y"]).0, 0);
     assert_eq!(code(&server, &["acquire", &a, "src/it's $HOME y"]), 1);
     assert_eq!(local(&clone, &["list"]).1, out(&server, &["list"]));
+    assert_eq!(local(&clone, &["release", &b]).0, 0);
+    assert_eq!(out(&server, &["list"]).lines().count(), 1);
     fs::write(d.join("home/down"), "").unwrap();
     assert_eq!(local(&clone, &["acquire", &b, "src/x"]).0, 2);
 }
