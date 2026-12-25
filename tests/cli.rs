@@ -68,7 +68,7 @@ fn same_file_by_any_path() {
         assert_eq!(code(&d, &["acquire", &b, p]), 1, "{p}");
     }
     // Another case is another file, unless the file system finds the existing one.
-    let other_case = if cfg!(windows) { 1 } else { 0 };
+    let other_case = if cfg!(any(windows, target_os = "macos")) { 1 } else { 0 };
     assert_eq!(code(&d, &["acquire", &b, "sub/LIST"]), other_case);
     assert_eq!(code(&d, &["acquire", &a, "new/dir/file"]), 0);
     assert_eq!(code(&d, &["acquire", &b, "./new/dir/file"]), 1);
