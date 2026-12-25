@@ -97,7 +97,7 @@ pub fn connect(target: &str) {
         .unwrap_or_else(|| fail("the target must be <host>:<path>"));
     let dir = cwd();
     if let Some(root) = find_root(&dir) {
-        if root != dir || State::open(&root).remote.is_none() {
+        if root != dir || State::open(&root, false).remote.is_none() {
             fail(&format!("{} already exists", root.join(STATE).display()));
         }
     }
@@ -119,8 +119,8 @@ pub fn connect(target: &str) {
     if code != 0 {
         fail(&format!("cannot use {target}; nothing was saved"));
     }
-    let mut state = State::open(&dir);
-    if state.exists && state.remote.is_none() {
+    let mut state = State::open(&dir, true);
+    if !state.is_new && state.remote.is_none() {
         fail(&format!("{} already exists", dir.join(STATE).display()));
     }
     state.remote = Some((host.to_string(), path.to_string()));
@@ -145,7 +145,7 @@ pub fn serve() {
     if let Some(bad) = args.iter().skip(2).find(|p| !valid(p)) {
         fail(&format!("invalid path: {bad:?}"));
     }
-    let state = State::open(&root);
+    let state = State::open(&root, false);
     if state.remote.is_some() {
         fail(&format!("{} points to another machine", root.join(STATE).display()));
     }

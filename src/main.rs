@@ -5,15 +5,16 @@
 //!   lock <path relative to .tk.lock, with /> <id> <acquired>
 //! or a single record that hands every command to another machine over ssh, see remote.rs:
 //!   remote <host> <path>
-//! Times are unix seconds. Every command locks .tk.lock.guard while it reads and writes, and
-//! replaces .tk.lock by rename. The guard is a separate file because rename replaces .tk.lock.
-//! Paths that differ only in case or Unicode form are the same file, as on Windows and macOS.
+//! Times are unix seconds. An empty line ends the records; anything after it is ignored.
+//! Every command locks .tk.lock while it reads and writes. The file is rewritten in place,
+//! because replacing it would let another session lock the old one.
+//! Paths that differ only in Unicode form are the same file, since macOS may decompose names.
 
 mod remote;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,63 +42,57 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Key that is equal for names that Windows or macOS would treat as one file.
-fn key(path: &str) -> String {
-    path.nfc().collect::<String>().to_lowercase()
-}
-
+/// Owner of one file.
 struct Lock {
-    path: String,
     owner: String,
     time: u64,
 }
 
-/// Contents of .tk.lock, with the guard locked until dropped.
+/// Contents of .tk.lock, which stays locked until this is dropped.
 struct State {
     root: PathBuf,
-    exists: bool,
+    is_new: bool,
     remote: Option<(String, String)>,
     sessions: BTreeMap<String, u64>,
     locks: BTreeMap<String, Lock>,
-    _guard: File,
+    file: File,
 }
 
 impl State {
-    fn open(root: &Path) -> State {
-        let path = root.join(format!("{STATE}.guard"));
-        let guard = OpenOptions::new()
-            .create(true)
-            .append(true)
+    /// Lock and read .tk.lock in root. With create, make it if it is missing.
+    fn open(root: &Path, create: bool) -> State {
+        let path = root.join(STATE);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
             .open(&path)
             .and_then(|f| f.lock().map(|_| f))
             .unwrap_or_else(|e| fail(&format!("cannot lock {}: {e}", path.display())));
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap_or_else(|e| fail(&format!("cannot read {}: {e}", path.display())));
         let mut state = State {
             root: root.into(),
-            exists: true,
+            is_new: text.is_empty(),
             remote: None,
             sessions: BTreeMap::new(),
             locks: BTreeMap::new(),
-            _guard: guard,
+            file,
         };
-        let file = root.join(STATE);
-        let text = match fs::read_to_string(&file) {
-            Ok(t) => t,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                state.exists = false;
-                return state;
-            }
-            Err(e) => fail(&format!("cannot read {}: {e}", file.display())),
-        };
+        if state.is_new {
+            return state;
+        }
+        let (text, _) =
+            text.split_once("\n\n").unwrap_or_else(|| fail(&format!("{} is incomplete", path.display())));
         for (i, line) in text.lines().enumerate() {
-            let bad = || -> ! { fail(&format!("invalid record at {}:{}", file.display(), i + 1)) };
+            let bad = || -> ! { fail(&format!("invalid record at {}:{}", path.display(), i + 1)) };
             let time = |t: &str| t.parse::<u64>().unwrap_or_else(|_| bad());
             match line.split('\t').collect::<Vec<_>>().as_slice() {
                 ["session", id, t] => {
                     state.sessions.insert(id.to_string(), time(t));
                 }
                 ["lock", path, id, t] => {
-                    let lock = Lock { path: path.to_string(), owner: id.to_string(), time: time(t) };
-                    state.locks.insert(key(path), lock);
+                    state.locks.insert(path.to_string(), Lock { owner: id.to_string(), time: time(t) });
                 }
                 ["remote", host, path] => state.remote = Some((host.to_string(), path.to_string())),
                 _ => bad(),
@@ -106,7 +101,7 @@ impl State {
         state
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
         let mut text = String::new();
         if let Some((host, path)) = &self.remote {
             text += &format!("remote\t{host}\t{path}\n");
@@ -114,14 +109,16 @@ impl State {
         for (id, t) in &self.sessions {
             text += &format!("session\t{id}\t{t}\n");
         }
-        for Lock { path, owner, time } in self.locks.values() {
+        for (path, Lock { owner, time }) in &self.locks {
             text += &format!("lock\t{path}\t{owner}\t{time}\n");
         }
-        let file = self.root.join(STATE);
-        let tmp = self.root.join(format!("{STATE}.tmp"));
-        fs::write(&tmp, text)
-            .and_then(|_| fs::rename(&tmp, &file))
-            .unwrap_or_else(|e| fail(&format!("cannot write {}: {e}", file.display())));
+        text.push('\n');
+        // One write, then drop the old tail, so a kill at any point leaves readable records.
+        self.file
+            .rewind()
+            .and_then(|_| self.file.write_all(text.as_bytes()))
+            .and_then(|_| self.file.set_len(text.len() as u64))
+            .unwrap_or_else(|e| fail(&format!("cannot write {}: {e}", self.root.join(STATE).display())));
     }
 }
 
@@ -172,7 +169,9 @@ fn locate(args: &[&str]) -> (PathBuf, Vec<String>) {
             .ok()
             .and_then(|p| p.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>())
             .unwrap_or_else(|| fail(&format!("path is not valid Unicode: {arg}")))
-            .join("/");
+            .join("/")
+            .nfc()
+            .collect::<String>();
         if name.contains(['\t', '\n', '\r']) {
             fail(&format!("path has a tab or newline: {arg:?}"));
         }
@@ -186,7 +185,7 @@ fn locate(args: &[&str]) -> (PathBuf, Vec<String>) {
 
 /// Run a command on the .tk.lock in root, here or on the machine it points to.
 fn run(root: &Path, args: &[&str]) {
-    let state = State::open(root);
+    let state = State::open(root, args == ["init"]);
     match state.remote.clone() {
         Some((host, path)) => {
             drop(state);
@@ -217,7 +216,7 @@ fn init(mut state: State) {
     let id = uuid::Uuid::new_v4().to_string();
     state.sessions.insert(id.clone(), now());
     state.save();
-    if !state.exists {
+    if state.is_new {
         eprintln!("created {}", state.root.join(STATE).display());
     }
     println!("{id}");
@@ -227,8 +226,8 @@ fn acquire(mut state: State, id: &str, paths: &[&str]) {
     check_session(&state, id);
     let mut conflict = false;
     for path in paths {
-        if let Some(lock) = state.locks.get(&key(path)).filter(|l| l.owner != id) {
-            eprintln!("tk lock: {} is owned by {}", lock.path, lock.owner);
+        if let Some(lock) = state.locks.get(*path).filter(|l| l.owner != id) {
+            eprintln!("tk lock: {path} is owned by {}", lock.owner);
             conflict = true;
         }
     }
@@ -236,20 +235,18 @@ fn acquire(mut state: State, id: &str, paths: &[&str]) {
         exit(1);
     }
     for path in paths {
-        let lock = || Lock { path: path.nfc().collect(), owner: id.to_string(), time: now() };
-        state.locks.entry(key(path)).or_insert_with(lock);
+        state.locks.entry(path.to_string()).or_insert_with(|| Lock { owner: id.to_string(), time: now() });
     }
     state.save();
 }
 
 fn release(mut state: State, id: &str, paths: &[&str]) {
     check_session(&state, id);
-    let keys: BTreeSet<String> = paths.iter().map(|p| key(p)).collect();
     let mut conflict = false;
     for path in paths {
-        match state.locks.get(&key(path)) {
+        match state.locks.get(*path) {
             Some(lock) if lock.owner == id => continue,
-            Some(lock) => eprintln!("tk lock: {} is owned by {}", lock.path, lock.owner),
+            Some(lock) => eprintln!("tk lock: {path} is owned by {}", lock.owner),
             None => eprintln!("tk lock: {path} is not owned"),
         }
         conflict = true;
@@ -257,12 +254,12 @@ fn release(mut state: State, id: &str, paths: &[&str]) {
     if conflict {
         exit(1);
     }
-    state.locks.retain(|k, _| !keys.contains(k));
+    state.locks.retain(|path, _| !paths.contains(&path.as_str()));
     state.save();
 }
 
 fn list(state: State) {
-    for Lock { path, owner, time } in state.locks.values() {
+    for (path, Lock { owner, time }) in &state.locks {
         println!("{path}\t{owner}\t{}m", now().saturating_sub(*time) / 60);
     }
 }

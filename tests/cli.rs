@@ -64,14 +64,35 @@ fn same_file_by_any_path() {
     assert_eq!(code(&d.join("sub"), &["acquire", &a, "list"]), 0);
     let abs = d.join("sub/list");
     let link = if cfg!(unix) { "link" } else { r"sub\list" };
-    for p in ["sub/list", "./sub/../sub/list", link, abs.to_str().unwrap(), "SUB/List"] {
+    for p in ["sub/list", "./sub/../sub/list", link, abs.to_str().unwrap()] {
         assert_eq!(code(&d, &["acquire", &b, p]), 1, "{p}");
     }
+    // Another case is another file, unless the file system finds the existing one.
+    let other_case = if cfg!(windows) { 1 } else { 0 };
+    assert_eq!(code(&d, &["acquire", &b, "sub/LIST"]), other_case);
     assert_eq!(code(&d, &["acquire", &a, "new/dir/file"]), 0);
     assert_eq!(code(&d, &["acquire", &b, "./new/dir/file"]), 1);
     assert_eq!(code(&d, &["acquire", &a, "sub"]), 2);
     assert_eq!(code(&d, &["acquire", &a, "\u{ac00}.md"]), 0);
     assert_eq!(code(&d, &["acquire", &b, "\u{1100}\u{1161}.md"]), 1);
+}
+
+#[test]
+fn interrupted_write() {
+    let d = temp("interrupted");
+    let a = out(&d, &["init"]);
+    assert_eq!(code(&d, &["acquire", &a, "x"]), 0);
+    let (file, before) = (d.join(".tk.lock"), out(&d, &["list"]));
+    let text = fs::read_to_string(&file).unwrap();
+    // Killed before the old, longer records were cut off.
+    fs::write(&file, format!("{text}ck\told\t{a}\t1\n\n")).unwrap();
+    assert_eq!(out(&d, &["list"]), before);
+    assert_eq!(code(&d, &["acquire", &a, "x"]), 0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    // Cut short, as after a full disk.
+    fs::write(&file, &text[..text.len() - 3]).unwrap();
+    assert_eq!(code(&d, &["list"]), 2);
+    assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
 }
 
 #[test]
