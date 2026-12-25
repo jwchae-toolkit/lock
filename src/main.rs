@@ -27,7 +27,8 @@ const STATE: &str = ".tk.lock";
 const USAGE: &str = "usage: tk lock <command>
   init                    print a new session id; creates .tk.lock here if no parent folder has one
   init --remote <host>:<path>
-                          use the .tk.lock in that folder of an ssh host; run by the user, once per clone
+                          use the .tk.lock in that folder of an ssh host; run by the user, once per clone,
+                          before any init there
   acquire <id> <path>...  own existing files before editing them
   release <id> <path>...  give up owned files, even if they were deleted
   release <id>            give up every file the session owns
@@ -35,7 +36,13 @@ const USAGE: &str = "usage: tk lock <command>
   list -l                 also print released files, with the times of the last acquire and release
   serve                   answer one request from another machine; run by ssh
   acquire and release change nothing unless every path succeeds
+  with several clones, pull after acquire and push before release
   exit code: 0 ok, 1 owned by another session or not owned, 2 other errors";
+
+/// What to do without a .tk.lock. A plain init in a clone of a shared project would start a
+/// second one, and two sessions could then own the same file.
+const NO_STATE_HINT: &str = "run tk lock init, or if another machine has it, \
+    ask the user to run tk lock init --remote <host>:<path>";
 
 fn fail(msg: &str) -> ! {
     eprintln!("tk lock: {msg}");
@@ -176,7 +183,7 @@ fn locate(args: &[&str]) -> (PathBuf, Vec<String>) {
         let found = path
             .parent()
             .and_then(find_root)
-            .unwrap_or_else(|| fail(&format!("no {STATE} above {arg}; run tk lock init first")));
+            .unwrap_or_else(|| fail(&format!("no {STATE} above {arg}; {NO_STATE_HINT}")));
         let name = path
             .strip_prefix(&found)
             .ok()
@@ -202,6 +209,9 @@ fn run(root: &Path, args: &[&str]) {
     match state.remote.clone() {
         Some((host, path)) => {
             drop(state);
+            if args == ["init"] {
+                eprintln!("using the {STATE} of {host}:{path}");
+            }
             remote::forward(&host, &path, args);
         }
         None => apply(state, args),
@@ -223,7 +233,7 @@ fn apply(state: State, args: &[&str]) {
 
 fn check_session(state: &State, id: &str) {
     if !state.sessions.contains_key(id) {
-        fail(&format!("unknown session id {id} in {}; run tk lock init there", state.root.join(STATE).display()));
+        fail(&format!("unknown session id {id} in {}; run tk lock init in that project to get one", state.root.join(STATE).display()));
     }
 }
 
@@ -238,7 +248,7 @@ fn init(mut state: State) {
     state.sessions.insert(id.clone(), now());
     state.save();
     if state.is_new {
-        eprintln!("created {}", state.root.join(STATE).display());
+        eprintln!("created {}; no other machine shares it yet", state.root.join(STATE).display());
     }
     // Only the id goes to stdout, so scripts can capture it.
     println!("{id}");
@@ -247,7 +257,8 @@ fn init(mut state: State) {
   tk lock acquire {id} <path>...  own existing files before editing them
   tk lock release {id} <path>...  give them up when done
   tk lock release {id}            give up all of them
-  tk lock list [-l]               show owned files; -l adds times and released files"
+  tk lock list [-l]               show owned files; -l adds times and released files
+with several clones, pull after acquire and push before release"
     );
 }
 
@@ -256,11 +267,13 @@ fn acquire(mut state: State, id: &str, paths: &[&str]) {
     let mut conflict = false;
     for path in paths {
         if let Some(owner) = state.owner(path).filter(|owner| *owner != id) {
-            eprintln!("tk lock: {path} is owned by {owner}");
+            let minutes = now().saturating_sub(state.locks[*path].acquired) / 60;
+            eprintln!("tk lock: {path} is owned by {owner}, acquired {minutes}m ago");
             conflict = true;
         }
     }
     if conflict {
+        eprintln!("tk lock: nothing new was acquired");
         exit(1);
     }
     for path in paths {
@@ -284,6 +297,7 @@ fn release(mut state: State, id: &str, paths: &[&str]) {
         conflict = true;
     }
     if conflict {
+        eprintln!("tk lock: nothing was released");
         exit(1);
     }
     for path in paths {
@@ -332,7 +346,7 @@ fn main() {
         ["init", "--remote", target] => remote::connect(target),
         [cmd @ ("acquire" | "release"), id, paths @ ..] if !paths.is_empty() => {
             if let Some(path) = paths.iter().find(|p| *cmd == "acquire" && !Path::new(p).is_file()) {
-                fail(&format!("{path} is not an existing file"));
+                fail(&format!("{path} is not an existing file; if it is new, create it first"));
             }
             let (root, paths) = locate(paths);
             let mut request = vec![*cmd, *id];
@@ -341,7 +355,7 @@ fn main() {
         }
         ["list"] | ["list", "-l"] | ["release", _] => {
             let root = find_root(&cwd());
-            run(&root.unwrap_or_else(|| fail(&format!("no {STATE} here or above; run tk lock init first"))), &args);
+            run(&root.unwrap_or_else(|| fail(&format!("no {STATE} here or above; {NO_STATE_HINT}"))), &args);
         }
         ["serve"] => remote::serve(),
         _ => {

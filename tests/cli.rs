@@ -31,6 +31,32 @@ fn out(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(o.stdout).unwrap().trim().to_string()
 }
 
+fn err(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8(command(dir, args).stderr(Stdio::piped()).output().unwrap().stderr).unwrap()
+}
+
+/// Messages that tell an agent what to do next.
+#[test]
+fn messages() {
+    let d = temp("messages");
+    touch(&d, &["x", "y"]);
+    fs::create_dir(d.join("sub")).unwrap();
+    assert!(err(&d, &["list"]).contains("--remote <host>:<path>"));
+    assert!(err(&d, &["acquire", "zzzz", "x"]).contains("--remote <host>:<path>"));
+    let (a, b) = (out(&d, &["init"]), out(&d, &["init"]));
+    assert_eq!(code(&d, &["acquire", &a, "x"]), 0);
+    assert_eq!(
+        err(&d, &["acquire", &b, "x", "y"]),
+        format!("tk lock: x is owned by {a}, acquired 0m ago\ntk lock: nothing new was acquired\n")
+    );
+    assert_eq!(err(&d, &["release", &a, "x", "y"]), "tk lock: y is not owned\ntk lock: nothing was released\n");
+    assert!(err(&d, &["acquire", &a, "new"]).contains("create it first"));
+    assert!(err(&d, &["init", "--remote", "host:path"]).contains("already exists and is not connected"));
+    assert!(err(&d.join("sub"), &["init", "--remote", "host:path"]).contains("in a parent folder already covers"));
+    fs::write(d.join(".tk.lock"), "remote\thost\tpath\n\n").unwrap();
+    assert!(err(&d.join("sub"), &["init", "--remote", "host:path"]).contains("already connects this one to host:path"));
+}
+
 #[test]
 fn ownership() {
     let d = temp("ownership");

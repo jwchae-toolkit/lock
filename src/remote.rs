@@ -88,6 +88,10 @@ fn create_key(key: &Path) {
     }
 }
 
+fn not_connected(dir: &Path) -> String {
+    format!("{} already exists and is not connected to another machine; delete it first", dir.join(STATE).display())
+}
+
 /// Point the current folder at the .tk.lock of another machine, after checking that it works.
 pub fn connect(target: &str) {
     let (host, path) = target
@@ -97,8 +101,19 @@ pub fn connect(target: &str) {
         .unwrap_or_else(|| fail("the target must be <host>:<path>"));
     let dir = cwd();
     if let Some(root) = find_root(&dir) {
-        if root != dir || State::open(&root, false).remote.is_none() {
-            fail(&format!("{} already exists", root.join(STATE).display()));
+        let file = root.join(STATE);
+        match State::open(&root, false).remote.clone() {
+            None if root == dir => fail(&not_connected(&dir)),
+            None => fail(&format!(
+                "{} in a parent folder already covers this one and is not connected to another machine; \
+                 delete it first, or keep using it",
+                file.display()
+            )),
+            Some((host, path)) if root != dir => fail(&format!(
+                "{} in a parent folder already connects this one to {host}:{path}",
+                file.display()
+            )),
+            Some(_) => {}
         }
     }
     let key = key_path();
@@ -121,7 +136,7 @@ pub fn connect(target: &str) {
     }
     let mut state = State::open(&dir, true);
     if !state.is_new && state.remote.is_none() {
-        fail(&format!("{} already exists", dir.join(STATE).display()));
+        fail(&not_connected(&dir));
     }
     state.remote = Some((host.to_string(), path.to_string()));
     state.save();
