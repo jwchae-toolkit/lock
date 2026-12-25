@@ -56,18 +56,22 @@ fn same_file_by_any_path() {
     let d = temp("same_file");
     fs::create_dir(d.join("sub")).unwrap();
     fs::write(d.join("sub/list"), "").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("sub/list", d.join("link")).unwrap();
     let a = out(&d, &["init"]);
     let b = out(&d.join("sub"), &["init"]);
     assert!(!d.join("sub/.tk.lock").exists());
     assert_eq!(code(&d.join("sub"), &["acquire", &a, "list"]), 0);
     let abs = d.join("sub/list");
-    for p in ["sub/list", "./sub/../sub/list", "link", abs.to_str().unwrap()] {
+    let link = if cfg!(unix) { "link" } else { r"sub\list" };
+    for p in ["sub/list", "./sub/../sub/list", link, abs.to_str().unwrap(), "SUB/List"] {
         assert_eq!(code(&d, &["acquire", &b, p]), 1, "{p}");
     }
     assert_eq!(code(&d, &["acquire", &a, "new/dir/file"]), 0);
     assert_eq!(code(&d, &["acquire", &b, "./new/dir/file"]), 1);
     assert_eq!(code(&d, &["acquire", &a, "sub"]), 2);
+    assert_eq!(code(&d, &["acquire", &a, "\u{ac00}.md"]), 0);
+    assert_eq!(code(&d, &["acquire", &b, "\u{1100}\u{1161}.md"]), 1);
 }
 
 #[test]
@@ -88,4 +92,46 @@ fn parallel_sessions() {
         assert!(own.into_iter().all(|mut c| c.wait().unwrap().success()));
     }
     assert_eq!(out(&d, &["list"]).lines().count(), 10 + 40 * 10);
+}
+
+/// Two clones share one .tk.lock. A fake ssh runs `serve` directly, or fails if `down` exists.
+#[cfg(unix)]
+#[test]
+fn remote() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = temp("remote");
+    for sub in ["bin", "home/.ssh", "server/src", "clone/src"] {
+        fs::create_dir_all(d.join(sub)).unwrap();
+    }
+    let ssh = d.join("bin/ssh");
+    let script = "[ -e \"$HOME/down\" ] && exit 255\ncd \"$HOME\" && exec \"$LOCK\" serve";
+    fs::write(&ssh, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let (server, clone) = (d.join("server"), d.join("clone"));
+    let target = format!("host:{}", server.display());
+    let local = |dir: &Path, args: &[&str]| {
+        let mut c = command(dir, args);
+        c.env("HOME", d.join("home")).env("LOCK", env!("CARGO_BIN_EXE_lock"));
+        c.env("PATH", format!("{}:{}", d.join("bin").display(), std::env::var("PATH").unwrap()));
+        let o = c.stdin(Stdio::null()).output().unwrap();
+        (o.status.code().unwrap(), String::from_utf8(o.stdout).unwrap().trim().to_string())
+    };
+    // No key, and no terminal to ask in.
+    assert_eq!(local(&clone, &["init", "--remote", &target]).0, 2);
+    fs::write(d.join("home/.ssh/tk_lock"), "").unwrap();
+    // The server folder has no .tk.lock yet.
+    assert_eq!(local(&clone, &["init", "--remote", &target]).0, 2);
+    assert!(!clone.join(".tk.lock").exists());
+
+    let a = out(&server, &["init"]);
+    assert_eq!(local(&clone, &["init", "--remote", &target]).0, 0);
+    let (status, b) = local(&clone.join("src"), &["init"]);
+    assert_eq!((status, b.len()), (0, 36));
+    assert_eq!(code(&server, &["acquire", &a, "src/x"]), 0);
+    assert_eq!(local(&clone.join("src"), &["acquire", &b, "x"]).0, 1);
+    assert_eq!(local(&clone.join("src"), &["acquire", &b, "it's $HOME y"]).0, 0);
+    assert_eq!(code(&server, &["acquire", &a, "src/it's $HOME y"]), 1);
+    assert_eq!(local(&clone, &["list"]).1, out(&server, &["list"]));
+    fs::write(d.join("home/down"), "").unwrap();
+    assert_eq!(local(&clone, &["acquire", &b, "z"]).0, 2);
 }

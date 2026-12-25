@@ -2,23 +2,33 @@
 //! `init` issues a session id; `acquire` and `release` take it as the first argument.
 //! State is .tk.lock, found by walking up from each path, one tab-separated record per line:
 //!   session <id> <issued>
-//!   lock <path relative to .tk.lock> <id> <acquired>
-//! Times are unix seconds. Every command holds flock on the directory of .tk.lock while it
-//! reads and writes, and replaces the file by rename.
+//!   lock <path relative to .tk.lock, with /> <id> <acquired>
+//! or a single record that hands every command to another machine over ssh, see remote.rs:
+//!   remote <host> <path>
+//! Times are unix seconds. Every command locks .tk.lock.guard while it reads and writes, and
+//! replaces .tk.lock by rename. The guard is a separate file because rename replaces .tk.lock.
+//! Paths that differ only in case or Unicode form are the same file, as on Windows and macOS.
+
+mod remote;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use unicode_normalization::UnicodeNormalization;
+
 const STATE: &str = ".tk.lock";
 const USAGE: &str = "usage: tk lock <command>
   init                    print a new session id; creates .tk.lock here if no parent folder has one
+  init --remote <host>:<path>
+                          use the .tk.lock in that folder of an ssh host; run by the user, once per machine
   acquire <id> <path>...  own files before editing them; they may not exist yet
   release <id> <path>...  give up owned files
   list                    print owned files: <path> <id> <minutes since acquired>
+  serve                   answer one request from another machine; run by ssh
   acquire and release change nothing unless every path succeeds
   exit code: 0 ok, 1 owned by another session or not owned, 2 other errors";
 
@@ -31,25 +41,51 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Contents of .tk.lock, with the directory lock held until dropped.
+/// Key that is equal for names that Windows or macOS would treat as one file.
+fn key(path: &str) -> String {
+    path.nfc().collect::<String>().to_lowercase()
+}
+
+struct Lock {
+    path: String,
+    owner: String,
+    time: u64,
+}
+
+/// Contents of .tk.lock, with the guard locked until dropped.
 struct State {
     root: PathBuf,
+    exists: bool,
+    remote: Option<(String, String)>,
     sessions: BTreeMap<String, u64>,
-    locks: BTreeMap<String, (String, u64)>,
+    locks: BTreeMap<String, Lock>,
     _guard: File,
 }
 
 impl State {
-    /// Lock root and read its .tk.lock. The flag is false if the file does not exist.
-    fn open(root: &Path) -> (State, bool) {
-        let guard = File::open(root).unwrap_or_else(|e| fail(&format!("cannot open {}: {e}", root.display())));
-        guard.lock().unwrap_or_else(|e| fail(&format!("cannot lock {}: {e}", root.display())));
-        let mut state =
-            State { root: root.into(), sessions: BTreeMap::new(), locks: BTreeMap::new(), _guard: guard };
+    fn open(root: &Path) -> State {
+        let path = root.join(format!("{STATE}.guard"));
+        let guard = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|f| f.lock().map(|_| f))
+            .unwrap_or_else(|e| fail(&format!("cannot lock {}: {e}", path.display())));
+        let mut state = State {
+            root: root.into(),
+            exists: true,
+            remote: None,
+            sessions: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            _guard: guard,
+        };
         let file = root.join(STATE);
         let text = match fs::read_to_string(&file) {
             Ok(t) => t,
-            Err(e) if e.kind() == ErrorKind::NotFound => return (state, false),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                state.exists = false;
+                return state;
+            }
             Err(e) => fail(&format!("cannot read {}: {e}", file.display())),
         };
         for (i, line) in text.lines().enumerate() {
@@ -60,21 +96,26 @@ impl State {
                     state.sessions.insert(id.to_string(), time(t));
                 }
                 ["lock", path, id, t] => {
-                    state.locks.insert(path.to_string(), (id.to_string(), time(t)));
+                    let lock = Lock { path: path.to_string(), owner: id.to_string(), time: time(t) };
+                    state.locks.insert(key(path), lock);
                 }
+                ["remote", host, path] => state.remote = Some((host.to_string(), path.to_string())),
                 _ => bad(),
             }
         }
-        (state, true)
+        state
     }
 
     fn save(&self) {
         let mut text = String::new();
+        if let Some((host, path)) = &self.remote {
+            text += &format!("remote\t{host}\t{path}\n");
+        }
         for (id, t) in &self.sessions {
             text += &format!("session\t{id}\t{t}\n");
         }
-        for (path, (id, t)) in &self.locks {
-            text += &format!("lock\t{path}\t{id}\t{t}\n");
+        for Lock { path, owner, time } in self.locks.values() {
+            text += &format!("lock\t{path}\t{owner}\t{time}\n");
         }
         let file = self.root.join(STATE);
         let tmp = self.root.join(format!("{STATE}.tmp"));
@@ -116,56 +157,78 @@ fn resolve(arg: &str) -> PathBuf {
     }
 }
 
-/// Open the .tk.lock that covers args, and return the args as its record paths.
-fn open_for(id: &str, args: &[&str]) -> (State, BTreeSet<String>) {
+/// Folder of the .tk.lock that covers args, and args relative to it.
+fn locate(args: &[&str]) -> (PathBuf, Vec<String>) {
     let mut root: Option<PathBuf> = None;
-    let mut paths = BTreeSet::new();
+    let mut paths = Vec::new();
     for arg in args {
         let path = resolve(arg);
-        let dir = path.parent().unwrap_or(&path);
-        let found =
-            find_root(dir).unwrap_or_else(|| fail(&format!("no {STATE} above {arg}; run tk lock init first")));
-        let name = path.strip_prefix(&found).ok().and_then(Path::to_str).unwrap_or_else(|| fail(&format!("invalid path: {arg}")));
+        let found = path
+            .parent()
+            .and_then(find_root)
+            .unwrap_or_else(|| fail(&format!("no {STATE} above {arg}; run tk lock init first")));
+        let name = path
+            .strip_prefix(&found)
+            .ok()
+            .and_then(|p| p.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>())
+            .unwrap_or_else(|| fail(&format!("path is not valid Unicode: {arg}")))
+            .join("/");
         if name.contains(['\t', '\n', '\r']) {
             fail(&format!("path has a tab or newline: {arg:?}"));
         }
-        paths.insert(name.to_string());
+        paths.push(name);
         if root.get_or_insert_with(|| found.clone()) != &found {
             fail(&format!("paths belong to different {STATE} files; run once for each"));
         }
     }
-    let root = root.unwrap_or_else(|| fail("no paths"));
-    let (state, _) = State::open(&root);
-    if !state.sessions.contains_key(id) {
-        fail(&format!("unknown session id {id} in {}; run tk lock init there", root.join(STATE).display()));
-    }
-    (state, paths)
+    (root.unwrap_or_else(|| fail("no paths")), paths)
 }
 
-fn init() {
-    let dir = cwd();
-    let (mut state, exists) = State::open(&find_root(&dir).unwrap_or(dir));
-    let id = fs::read_to_string("/proc/sys/kernel/random/uuid")
-        .unwrap_or_else(|e| fail(&format!("cannot generate an id: {e}")))
-        .trim()
-        .to_string();
+/// Run a command on the .tk.lock in root, here or on the machine it points to.
+fn run(root: &Path, args: &[&str]) {
+    let state = State::open(root);
+    match state.remote.clone() {
+        Some((host, path)) => {
+            drop(state);
+            remote::forward(&host, &path, args);
+        }
+        None => apply(state, args),
+    }
+}
+
+/// Run a command on local state. Paths are relative to its folder.
+fn apply(state: State, args: &[&str]) {
+    match args {
+        ["init"] => init(state),
+        ["acquire", id, paths @ ..] if !paths.is_empty() => acquire(state, id, paths),
+        ["release", id, paths @ ..] if !paths.is_empty() => release(state, id, paths),
+        ["list"] => list(state),
+        _ => fail("invalid request"),
+    }
+}
+
+fn check_session(state: &State, id: &str) {
+    if !state.sessions.contains_key(id) {
+        fail(&format!("unknown session id {id} in {}; run tk lock init there", state.root.join(STATE).display()));
+    }
+}
+
+fn init(mut state: State) {
+    let id = uuid::Uuid::new_v4().to_string();
     state.sessions.insert(id.clone(), now());
     state.save();
-    if !exists {
+    if !state.exists {
         eprintln!("created {}", state.root.join(STATE).display());
     }
     println!("{id}");
 }
 
-fn acquire(id: &str, args: &[&str]) {
-    if let Some(dir) = args.iter().find(|a| Path::new(a).is_dir()) {
-        fail(&format!("{dir} is a folder; acquire files"));
-    }
-    let (mut state, paths) = open_for(id, args);
+fn acquire(mut state: State, id: &str, paths: &[&str]) {
+    check_session(&state, id);
     let mut conflict = false;
-    for path in &paths {
-        if let Some((owner, _)) = state.locks.get(path).filter(|(owner, _)| owner != id) {
-            eprintln!("tk lock: {path} is owned by {owner}");
+    for path in paths {
+        if let Some(lock) = state.locks.get(&key(path)).filter(|l| l.owner != id) {
+            eprintln!("tk lock: {} is owned by {}", lock.path, lock.owner);
             conflict = true;
         }
     }
@@ -173,18 +236,20 @@ fn acquire(id: &str, args: &[&str]) {
         exit(1);
     }
     for path in paths {
-        state.locks.entry(path).or_insert_with(|| (id.to_string(), now()));
+        let lock = || Lock { path: path.nfc().collect(), owner: id.to_string(), time: now() };
+        state.locks.entry(key(path)).or_insert_with(lock);
     }
     state.save();
 }
 
-fn release(id: &str, args: &[&str]) {
-    let (mut state, paths) = open_for(id, args);
+fn release(mut state: State, id: &str, paths: &[&str]) {
+    check_session(&state, id);
+    let keys: BTreeSet<String> = paths.iter().map(|p| key(p)).collect();
     let mut conflict = false;
-    for path in &paths {
-        match state.locks.get(path) {
-            Some((owner, _)) if owner == id => continue,
-            Some((owner, _)) => eprintln!("tk lock: {path} is owned by {owner}"),
+    for path in paths {
+        match state.locks.get(&key(path)) {
+            Some(lock) if lock.owner == id => continue,
+            Some(lock) => eprintln!("tk lock: {} is owned by {}", lock.path, lock.owner),
             None => eprintln!("tk lock: {path} is not owned"),
         }
         conflict = true;
@@ -192,15 +257,13 @@ fn release(id: &str, args: &[&str]) {
     if conflict {
         exit(1);
     }
-    state.locks.retain(|path, _| !paths.contains(path));
+    state.locks.retain(|k, _| !keys.contains(k));
     state.save();
 }
 
-fn list() {
-    let root = find_root(&cwd()).unwrap_or_else(|| fail(&format!("no {STATE} here or above; run tk lock init first")));
-    let (state, _) = State::open(&root);
-    for (path, (id, t)) in &state.locks {
-        println!("{path}\t{id}\t{}m", now().saturating_sub(*t) / 60);
+fn list(state: State) {
+    for Lock { path, owner, time } in state.locks.values() {
+        println!("{path}\t{owner}\t{}m", now().saturating_sub(*time) / 60);
     }
 }
 
@@ -208,10 +271,25 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["init"] => init(),
-        ["acquire", id, paths @ ..] if !paths.is_empty() => acquire(id, paths),
-        ["release", id, paths @ ..] if !paths.is_empty() => release(id, paths),
-        ["list"] => list(),
+        ["init"] => {
+            let dir = cwd();
+            run(&find_root(&dir).unwrap_or(dir), &args);
+        }
+        ["init", "--remote", target] => remote::connect(target),
+        [cmd @ ("acquire" | "release"), id, paths @ ..] if !paths.is_empty() => {
+            if let Some(dir) = paths.iter().find(|p| *cmd == "acquire" && Path::new(p).is_dir()) {
+                fail(&format!("{dir} is a folder; acquire files"));
+            }
+            let (root, paths) = locate(paths);
+            let mut request = vec![*cmd, *id];
+            request.extend(paths.iter().map(String::as_str));
+            run(&root, &request);
+        }
+        ["list"] => {
+            let root = find_root(&cwd());
+            run(&root.unwrap_or_else(|| fail(&format!("no {STATE} here or above; run tk lock init first"))), &args);
+        }
+        ["serve"] => remote::serve(),
         _ => {
             eprintln!("{USAGE}");
             exit(2);
