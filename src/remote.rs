@@ -8,11 +8,18 @@ use std::fs;
 use std::io::{stdin, stderr, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
+use std::thread::sleep;
+use std::time::Duration;
 
 use crate::{apply, cwd, fail, find_root, State, STATE};
 
 /// Exit code of ssh when the connection itself fails.
 const SSH_FAILED: i32 = 255;
+/// What ssh prints when it reached the host but the key is not registered.
+const KEY_REFUSED: &str = "Permission denied";
+const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// 10 minutes.
+const MAX_CHECKS: u32 = 120;
 /// ssh runs commands without the login PATH, so add the usual install folders.
 const SERVE: &str = "PATH=$HOME/.local/bin:$HOME/.cargo/bin:$PATH tk lock serve";
 
@@ -33,7 +40,8 @@ fn ask(prompt: &str) -> String {
     }
 }
 
-fn send(host: &str, path: &str, args: &[&str], batch: bool, stdout: Stdio) -> i32 {
+/// Exit code of the command, and its messages if stderr is piped.
+fn send(host: &str, path: &str, args: &[&str], batch: bool, stdout: Stdio, stderr: Stdio) -> (i32, String) {
     let batch = if batch { "BatchMode=yes" } else { "BatchMode=no" };
     let mut child = Command::new("ssh")
         .arg("-T")
@@ -44,12 +52,16 @@ fn send(host: &str, path: &str, args: &[&str], batch: bool, stdout: Stdio) -> i3
         .args([host, SERVE])
         .stdin(Stdio::piped())
         .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .unwrap_or_else(|e| fail(&format!("cannot run ssh: {e}")));
     // If ssh fails early this write fails too; the exit code below reports it.
     let request = format!("{path}\n{}\n", args.join("\n"));
     let _ = child.stdin.take().map(|mut pipe| pipe.write_all(request.as_bytes()));
-    child.wait().ok().and_then(|s| s.code()).unwrap_or(SSH_FAILED)
+    match child.wait_with_output() {
+        Ok(out) => (out.status.code().unwrap_or(SSH_FAILED), String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Err(e) => (SSH_FAILED, e.to_string()),
+    }
 }
 
 /// Run a command on the other machine and exit with its result.
@@ -60,9 +72,21 @@ pub fn forward(host: &str, path: &str, args: &[&str]) {
             key_path().display()
         ));
     }
-    match send(host, path, args, true, Stdio::inherit()) {
+    match send(host, path, args, true, Stdio::inherit(), Stdio::inherit()).0 {
         SSH_FAILED => fail(&format!("cannot reach {host}; nothing was changed unless the connection was lost midway")),
         code => exit(code),
+    }
+}
+
+/// Repeated checks under a name that the host does not have look like an attack, and tools such
+/// as fail2ban block them. ssh does not tell a wrong name from a missing key, so ask first.
+fn confirm_user(host: &str) {
+    // -G prints the settings ssh would use, without connecting.
+    let settings = Command::new("ssh").args(["-G", host]).output().map(|o| o.stdout).unwrap_or_default();
+    let settings = String::from_utf8_lossy(&settings);
+    let user = settings.lines().find_map(|l| l.strip_prefix("user ")).unwrap_or("unknown").trim();
+    if !matches!(ask(&format!("Log in to {host} as user \"{user}\"? [y/N] ")).as_str(), "y" | "Y") {
+        fail("cancelled; give the user name as <user>@<host>:<path>");
     }
 }
 
@@ -86,6 +110,30 @@ fn create_key(key: &Path) {
     if !made.success() {
         fail("ssh-keygen failed");
     }
+}
+
+/// Show how to register the key, and check until the host accepts it.
+fn wait_for_key(host: &str, path: &str, key: &Path) -> i32 {
+    let check = || send(host, path, &["list"], true, Stdio::null(), Stdio::piped());
+    let (mut code, mut error) = check();
+    if code == SSH_FAILED && error.contains(KEY_REFUSED) {
+        let public = fs::read_to_string(key.with_extension("pub"))
+            .unwrap_or_else(|e| fail(&format!("cannot read {}.pub: {e}", key.display())));
+        eprintln!("\nThe key is not registered on {host} yet. Add this line to ~/.ssh/authorized_keys there:\n");
+        eprintln!("restrict,command=\"{SERVE}\" {}\n", public.trim());
+        eprintln!("Waiting for it, up to 10 minutes; Ctrl+C to stop.");
+        for _ in 0..MAX_CHECKS {
+            sleep(CHECK_INTERVAL);
+            (code, error) = check();
+            if code != SSH_FAILED || !error.contains(KEY_REFUSED) {
+                break;
+            }
+        }
+    }
+    if code != 0 {
+        eprintln!("{error}");
+    }
+    code
 }
 
 fn not_connected(dir: &Path) -> String {
@@ -117,20 +165,17 @@ pub fn connect(target: &str) {
             Some(_) => {}
         }
     }
+    if interactive() {
+        confirm_user(host);
+    }
     let key = key_path();
-    let fresh = !key.exists();
-    if fresh {
+    if !key.exists() {
         create_key(&key);
     }
-    let check = || send(host, path, &["list"], !interactive(), Stdio::null());
-    let mut code = if fresh { SSH_FAILED } else { check() };
+    // The first check may ask the user to trust the host.
+    let mut code = send(host, path, &["list"], !interactive(), Stdio::null(), Stdio::inherit()).0;
     if code == SSH_FAILED && interactive() {
-        let public = fs::read_to_string(key.with_extension("pub"))
-            .unwrap_or_else(|e| fail(&format!("cannot read {}.pub: {e}", key.display())));
-        eprintln!("\nAdd this line to ~/.ssh/authorized_keys on {host}:\n");
-        eprintln!("restrict,command=\"{SERVE}\" {}\n", public.trim());
-        ask("Press Enter when done. ");
-        code = check();
+        code = wait_for_key(host, path, &key);
     }
     if code != 0 {
         fail(&format!("cannot use {target}; nothing was saved"));
