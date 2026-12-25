@@ -9,6 +9,12 @@ fn temp(name: &str) -> PathBuf {
     dir
 }
 
+fn touch(dir: &Path, names: &[&str]) {
+    for name in names {
+        fs::write(dir.join(name), "").unwrap();
+    }
+}
+
 fn command(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_lock"));
     c.args(args).current_dir(dir).stderr(Stdio::null());
@@ -28,6 +34,7 @@ fn out(dir: &Path, args: &[&str]) -> String {
 #[test]
 fn ownership() {
     let d = temp("ownership");
+    touch(&d, &["x", "y"]);
     let (a, b) = (out(&d, &["init"]), out(&d, &["init"]));
     assert_ne!(a, b);
     assert_eq!(code(&d, &["acquire", &a, "x"]), 0);
@@ -43,6 +50,7 @@ fn ownership() {
 #[test]
 fn all_or_nothing() {
     let d = temp("all_or_nothing");
+    touch(&d, &["x", "y", "z"]);
     let (a, b) = (out(&d, &["init"]), out(&d, &["init"]));
     assert_eq!(code(&d, &["acquire", &a, "y"]), 0);
     let before = out(&d, &["list"]);
@@ -67,19 +75,35 @@ fn same_file_by_any_path() {
     for p in ["sub/list", "./sub/../sub/list", link, abs.to_str().unwrap()] {
         assert_eq!(code(&d, &["acquire", &b, p]), 1, "{p}");
     }
-    // Another case is another file, unless the file system finds the existing one.
-    let other_case = if cfg!(windows) { 1 } else { 0 };
-    assert_eq!(code(&d, &["acquire", &b, "sub/LIST"]), other_case);
-    assert_eq!(code(&d, &["acquire", &a, "new/dir/file"]), 0);
-    assert_eq!(code(&d, &["acquire", &b, "./new/dir/file"]), 1);
-    assert_eq!(code(&d, &["acquire", &a, "sub"]), 2);
+    // Another case is another file, which exists only if the file system ignores case.
+    assert_eq!(code(&d, &["acquire", &b, "sub/LIST"]), if cfg!(windows) { 1 } else { 2 });
+    // Two forms of one name, as macOS may decompose it.
+    touch(&d, &["\u{ac00}.md", "\u{1100}\u{1161}.md"]);
     assert_eq!(code(&d, &["acquire", &a, "\u{ac00}.md"]), 0);
     assert_eq!(code(&d, &["acquire", &b, "\u{1100}\u{1161}.md"]), 1);
 }
 
 #[test]
+fn missing_files() {
+    let d = temp("missing");
+    fs::create_dir(d.join("sub")).unwrap();
+    touch(&d, &["x", "y", "sub/z"]);
+    let a = out(&d, &["init"]);
+    assert_eq!(code(&d, &["acquire", &a, "x", "typo"]), 2);
+    assert_eq!(code(&d, &["acquire", &a, "sub"]), 2);
+    assert_eq!(out(&d, &["list"]), "");
+    assert_eq!(code(&d, &["acquire", &a, "x", "y", "sub/z"]), 0);
+    fs::remove_file(d.join("x")).unwrap();
+    fs::rename(d.join("y"), d.join("renamed")).unwrap();
+    fs::remove_dir_all(d.join("sub")).unwrap();
+    assert_eq!(code(&d, &["release", &a, "x", "y", "sub/z"]), 0);
+    assert_eq!(out(&d, &["list"]), "");
+}
+
+#[test]
 fn interrupted_write() {
     let d = temp("interrupted");
+    touch(&d, &["x"]);
     let a = out(&d, &["init"]);
     assert_eq!(code(&d, &["acquire", &a, "x"]), 0);
     let (file, before) = (d.join(".tk.lock"), out(&d, &["list"]));
@@ -92,7 +116,7 @@ fn interrupted_write() {
     // Cut short, as after a full disk.
     fs::write(&file, &text[..text.len() - 3]).unwrap();
     assert_eq!(code(&d, &["list"]), 2);
-    assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
 }
 
 #[test]
@@ -106,6 +130,8 @@ fn parallel_sessions() {
         .collect();
     for round in 0..10 {
         let shared = format!("shared{round}");
+        touch(&d, &[&shared]);
+        ids.iter().for_each(|id| touch(&d, &[&format!("{round}-{id}")]));
         let runs: Vec<_> = ids.iter().map(|id| spawn(&["acquire", id, &shared])).collect();
         let own: Vec<_> = ids.iter().map(|id| spawn(&["acquire", id, &format!("{round}-{id}")])).collect();
         let wins = runs.into_iter().filter_map(|mut c| c.wait().unwrap().success().then_some(())).count();
@@ -124,6 +150,7 @@ fn remote() {
     for sub in ["bin", "home/.ssh", "server/src", "clone/src"] {
         fs::create_dir_all(d.join(sub)).unwrap();
     }
+    touch(&d, &["server/src/x", "clone/src/x", "server/src/it's $HOME y", "clone/src/it's $HOME y"]);
     let ssh = d.join("bin/ssh");
     let script = "[ -e \"$HOME/down\" ] && exit 255\ncd \"$HOME\" && exec \"$LOCK\" serve";
     fs::write(&ssh, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -154,5 +181,5 @@ fn remote() {
     assert_eq!(code(&server, &["acquire", &a, "src/it's $HOME y"]), 1);
     assert_eq!(local(&clone, &["list"]).1, out(&server, &["list"]));
     fs::write(d.join("home/down"), "").unwrap();
-    assert_eq!(local(&clone, &["acquire", &b, "z"]).0, 2);
+    assert_eq!(local(&clone, &["acquire", &b, "src/x"]).0, 2);
 }

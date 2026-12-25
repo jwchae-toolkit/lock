@@ -26,8 +26,8 @@ const USAGE: &str = "usage: tk lock <command>
   init                    print a new session id; creates .tk.lock here if no parent folder has one
   init --remote <host>:<path>
                           use the .tk.lock in that folder of an ssh host; run by the user, once per clone
-  acquire <id> <path>...  own files before editing them; they may not exist yet
-  release <id> <path>...  give up owned files
+  acquire <id> <path>...  own existing files before editing them
+  release <id> <path>...  give up owned files, even if they were deleted
   list                    print owned files: <path> <id> <minutes since acquired>
   serve                   answer one request from another machine; run by ssh
   acquire and release change nothing unless every path succeeds
@@ -133,7 +133,7 @@ fn cwd() -> PathBuf {
         .unwrap_or_else(|e| fail(&format!("cannot read current folder: {e}")))
 }
 
-/// Absolute path without symlinks or `..`. Trailing parts may not exist yet.
+/// Absolute path without symlinks or `..`. Trailing parts may be missing, so deleted files can be released.
 fn resolve(arg: &str) -> PathBuf {
     let path = cwd().join(arg);
     let mut base = path.as_path();
@@ -274,8 +274,8 @@ fn main() {
         }
         ["init", "--remote", target] => remote::connect(target),
         [cmd @ ("acquire" | "release"), id, paths @ ..] if !paths.is_empty() => {
-            if let Some(dir) = paths.iter().find(|p| *cmd == "acquire" && Path::new(p).is_dir()) {
-                fail(&format!("{dir} is a folder; acquire files"));
+            if let Some(path) = paths.iter().find(|p| *cmd == "acquire" && !Path::new(p).is_file()) {
+                fail(&format!("{path} is not an existing file"));
             }
             let (root, paths) = locate(paths);
             let mut request = vec![*cmd, *id];
