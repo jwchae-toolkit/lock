@@ -119,8 +119,13 @@ fn wait_for_key(host: &str, path: &str, key: &Path) -> i32 {
     if code == SSH_FAILED && error.contains(KEY_REFUSED) {
         let public = fs::read_to_string(key.with_extension("pub"))
             .unwrap_or_else(|e| fail(&format!("cannot read {}.pub: {e}", key.display())));
-        eprintln!("\nThe key is not registered on {host} yet. Add this line to ~/.ssh/authorized_keys there:\n");
-        eprintln!("restrict,command=\"{SERVE}\" {}\n", public.trim());
+        // A whole command, because single quotes keep the shell from changing the line. It starts
+        // with a newline in case the file does not end with one.
+        eprintln!("\nThe key is not registered on {host} yet. Run this there, in your own terminal:\n");
+        eprintln!(
+            "printf '\\n%s\\n' 'restrict,command=\"{SERVE}\" {}' >> ~/.ssh/authorized_keys\n",
+            public.trim()
+        );
         eprintln!("Waiting for it, up to 10 minutes; Ctrl+C to stop.");
         for _ in 0..MAX_CHECKS {
             sleep(CHECK_INTERVAL);
